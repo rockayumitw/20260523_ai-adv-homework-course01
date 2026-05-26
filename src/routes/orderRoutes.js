@@ -2,6 +2,7 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const db = require('../database');
 const authMiddleware = require('../middleware/authMiddleware');
+const ecpayService = require('../services/ecpayService');
 
 const router = express.Router();
 
@@ -413,6 +414,164 @@ router.patch('/:id/pay', (req, res) => {
     error: null,
     message: action === 'success' ? '付款成功' : '付款失敗'
   });
+});
+
+/**
+ * @openapi
+ * /api/orders/{id}/ecpay-checkout:
+ *   post:
+ *     summary: 產生綠界 ECPay AIO 付款參數
+ *     tags: [Orders]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: 成功，回傳綠界付款表單所需的 action URL 與參數
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     action:
+ *                       type: string
+ *                     params:
+ *                       type: object
+ *                 error:
+ *                   type: string
+ *                   nullable: true
+ *                 message:
+ *                   type: string
+ *       400:
+ *         description: 訂單狀態不是 pending
+ *       404:
+ *         description: 訂單不存在
+ */
+router.post('/:id/ecpay-checkout', (req, res, next) => {
+  const userId = req.user.userId;
+  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+
+  if (!order) {
+    return res.status(404).json({ data: null, error: 'NOT_FOUND', message: '訂單不存在' });
+  }
+  if (order.status !== 'pending') {
+    return res.status(400).json({
+      data: null,
+      error: 'INVALID_STATUS',
+      message: '訂單狀態不是 pending，無法付款'
+    });
+  }
+
+  const orderItems = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.id);
+
+  const serverBaseUrl = `${req.protocol}://${req.get('host')}`;
+  const { action, params, merchantTradeNo } = ecpayService.buildPaymentParams({
+    order,
+    orderItems,
+    serverBaseUrl,
+  });
+
+  db.prepare('UPDATE orders SET ecpay_merchant_trade_no = ? WHERE id = ?').run(merchantTradeNo, order.id);
+
+  res.json({
+    data: { action, params },
+    error: null,
+    message: '已產生綠界付款參數'
+  });
+});
+
+/**
+ * @openapi
+ * /api/orders/{id}/verify-ecpay:
+ *   post:
+ *     summary: 向綠界查詢付款結果並更新訂單狀態
+ *     tags: [Orders]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: 成功，回傳更新後的訂單與綠界 TradeStatus
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 data:
+ *                   type: object
+ *                   properties:
+ *                     order:
+ *                       type: object
+ *                     tradeStatus:
+ *                       type: string
+ *                 error:
+ *                   type: string
+ *                   nullable: true
+ *                 message:
+ *                   type: string
+ *       400:
+ *         description: 尚未發起綠界付款
+ *       404:
+ *         description: 訂單不存在
+ */
+router.post('/:id/verify-ecpay', async (req, res, next) => {
+  const userId = req.user.userId;
+  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+
+  if (!order) {
+    return res.status(404).json({ data: null, error: 'NOT_FOUND', message: '訂單不存在' });
+  }
+  if (!order.ecpay_merchant_trade_no) {
+    return res.status(400).json({
+      data: null,
+      error: 'VALIDATION_ERROR',
+      message: '尚未發起綠界付款'
+    });
+  }
+
+  try {
+    const result = await ecpayService.queryTradeInfo(order.ecpay_merchant_trade_no);
+    const tradeStatus = result.TradeStatus;
+
+    let newStatus = order.status;
+    let message = '尚未付款';
+
+    if (tradeStatus === '1') {
+      newStatus = 'paid';
+      message = '付款成功';
+    } else if (tradeStatus !== '0') {
+      newStatus = 'failed';
+      message = '付款失敗';
+    }
+
+    if (newStatus !== order.status) {
+      db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(newStatus, order.id);
+    }
+
+    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id);
+    const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.id);
+
+    res.json({
+      data: { order: { ...updated, items }, tradeStatus },
+      error: null,
+      message
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;
